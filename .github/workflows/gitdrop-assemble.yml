@@ -1,0 +1,202 @@
+# gitdrop-workflow: 1
+#
+# Instalado pelo GitDrop. Junta os pedaços que o navegador enviou para uma branch temporária
+# (gitdrop-tmp/...), confere tamanho e SHA-256 de cada arquivo e publica no Git LFS (dentro do
+# repositório) ou como asset de Release. Os arquivos não saem do GitHub em nenhum momento.
+#
+# Só roda quando o GitDrop dispara (workflow_dispatch). Pode apagar este arquivo quando quiser;
+# o GitDrop instala de novo no próximo envio grande.
+name: GitDrop - montar arquivos grandes
+run-name: GitDrop ${{ inputs.job_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      staging_ref:
+        description: Branch temporária com os pedaços (gitdrop-tmp/...)
+        required: true
+        type: string
+      job_id:
+        description: Identificador desta etapa (usado pelo GitDrop para achar a execução)
+        required: true
+        type: string
+      branch:
+        description: Branch de destino dos arquivos LFS
+        required: false
+        type: string
+      tag:
+        description: Tag da Release
+        required: false
+        type: string
+      message:
+        description: Mensagem do commit (LFS)
+        required: false
+        type: string
+        default: Upload via GitDrop
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gitdrop-${{ inputs.staging_ref }}
+  cancel-in-progress: false
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Valores do disparo vão por variável de ambiente, nunca colados no script (evita injeção).
+      GH_TOKEN: ${{ github.token }}
+      STAGING_REF: ${{ inputs.staging_ref }}
+      TARGET_BRANCH: ${{ inputs.branch }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      COMMIT_MESSAGE: ${{ inputs.message }}
+    steps:
+      - name: Juntar e verificar
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${GITDROP_WORK:-$RUNNER_TEMP/gitdrop}"
+          REMOTE="${GITDROP_REMOTE:-https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
+          if [[ ! "$STAGING_REF" =~ ^gitdrop-tmp/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::staging_ref inválido: $STAGING_REF"; exit 1
+          fi
+          rm -rf "$WORK"; mkdir -p "$WORK/out"
+          git init -q "$WORK/stage"
+          git -C "$WORK/stage" fetch -q --depth=1 "$REMOTE" "refs/heads/$STAGING_REF"
+          git -C "$WORK/stage" cat-file blob FETCH_HEAD:job.json > "$WORK/job.json"
+
+          # Valida o pedido e gera um plano simples (uma linha por arquivo, separada por TAB).
+          node - "$WORK" <<'JS'
+          const fs = require('fs'), path = require('path')
+          const W = process.argv[2]
+          const fail = (m) => { console.log('::error::' + m); process.exit(1) }
+          const job = JSON.parse(fs.readFileSync(path.join(W, 'job.json'), 'utf8'))
+          if (job.version !== 1) fail('Versão do pedido desconhecida. Atualize o GitDrop.')
+          if (!Array.isArray(job.outputs) || job.outputs.length === 0) fail('Pedido sem arquivos.')
+          const seen = new Set(), kinds = new Set(), lines = []
+          job.outputs.forEach((o, i) => {
+            if (o.kind !== 'lfs' && o.kind !== 'release') fail('Tipo de destino inválido: ' + o.kind)
+            const n = String(o.name || '')
+            if (!n || n.length > 400 || /[\t\n\r\0\\]/.test(n)) fail('Nome inválido: ' + JSON.stringify(n))
+            if (o.kind === 'release' && !/^[A-Za-z0-9._-]+$/.test(n)) fail('Nome de asset inválido: ' + n)
+            if (o.kind === 'lfs') {
+              const segs = n.split('/')
+              if (segs.some((s) => !s || s === '.' || s === '..') || segs[0] === '.git' || segs[0] === '.github')
+                fail('Caminho inválido: ' + n)
+            }
+            if (!Number.isSafeInteger(o.size) || o.size < 0) fail('Tamanho inválido: ' + n)
+            if (!/^[0-9a-f]{64}$/.test(o.sha256 || '')) fail('SHA-256 inválido: ' + n)
+            if (!Array.isArray(o.chunks) || !o.chunks.every((c) => /^c[0-9]{6}$/.test(c))) fail('Lista de pedaços inválida: ' + n)
+            const key = o.kind + ':' + n
+            if (seen.has(key)) fail('Arquivo repetido no pedido: ' + n)
+            seen.add(key); kinds.add(o.kind)
+            fs.writeFileSync(path.join(W, 'chunks-' + i + '.txt'), o.chunks.map((c) => c + '\n').join(''))
+            lines.push([i, o.kind, o.size, o.sha256, n].join('\t'))
+          })
+          fs.writeFileSync(path.join(W, 'plan.tsv'), lines.join('\n') + '\n')
+          fs.writeFileSync(path.join(W, 'kinds.txt'), [...kinds].join('\n') + '\n')
+          if (typeof job.notes === 'string' && job.notes.trim()) fs.writeFileSync(path.join(W, 'notes.md'), job.notes)
+          JS
+
+          while IFS=$'\t' read -r i kind size sha name; do
+            out="$WORK/out/$i"
+            : > "$out"
+            while read -r c; do
+              git -C "$WORK/stage" cat-file blob "FETCH_HEAD:$c" >> "$out"
+            done < "$WORK/chunks-$i.txt"
+            got_size=$(stat -c %s "$out")
+            if [[ "$got_size" != "$size" ]]; then
+              echo "::error::$name: ficou com $got_size bytes, esperado $size."; exit 1
+            fi
+            got_sha=$(sha256sum "$out" | cut -d' ' -f1)
+            if [[ "$got_sha" != "$sha" ]]; then
+              echo "::error::$name: o SHA-256 não confere. Nada foi publicado."; exit 1
+            fi
+            echo "ok: $name ($size bytes, sha256 $sha)"
+          done < "$WORK/plan.tsv"
+          rm -rf "$WORK/stage"
+
+      - name: Publicar no Git LFS
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${GITDROP_WORK:-$RUNNER_TEMP/gitdrop}"
+          REMOTE="${GITDROP_REMOTE:-https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
+          if ! grep -qx lfs "$WORK/kinds.txt"; then echo "Nada para o LFS."; exit 0; fi
+          if [[ -z "$TARGET_BRANCH" ]]; then echo "::error::Branch de destino não informada."; exit 1; fi
+          export GIT_LFS_SKIP_SMUDGE=1
+          git clone -q --depth=1 --branch "$TARGET_BRANCH" "$REMOTE" "$WORK/repo"
+          cd "$WORK/repo"
+          git lfs install --local > /dev/null
+          git config user.name "GitDrop"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          add_files() {
+            while IFS=$'\t' read -r i kind size sha name; do
+              [[ "$kind" == lfs ]] || continue
+              mkdir -p "$(dirname -- "$name")"
+              git lfs track --filename "$name" > /dev/null
+              cp -f "$WORK/out/$i" "$name"
+              git add -- "$name"
+            done < "$WORK/plan.tsv"
+            git add .gitattributes
+          }
+          commit() {
+            if git diff --cached --quiet; then echo "Os arquivos já estavam iguais na branch."; exit 0; fi
+            git commit -q -m "$COMMIT_MESSAGE"
+          }
+
+          add_files; commit
+          for attempt in 1 2 3 4; do
+            if git push -q origin "HEAD:refs/heads/$TARGET_BRANCH"; then
+              echo "ok: commit $(git rev-parse --short HEAD) em $TARGET_BRANCH"; exit 0
+            fi
+            echo "A branch mudou durante a montagem; refazendo o commit por cima (tentativa $attempt)."
+            git fetch -q --depth=1 origin "$TARGET_BRANCH"
+            git reset -q --hard FETCH_HEAD
+            add_files; commit
+          done
+          echo "::error::Não consegui publicar na branch $TARGET_BRANCH (protegida ou mudando sem parar?)."; exit 1
+
+      - name: Publicar na Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="${GITDROP_WORK:-$RUNNER_TEMP/gitdrop}"
+          if ! grep -qx release "$WORK/kinds.txt"; then echo "Nada para a Release."; exit 0; fi
+          if [[ -z "$RELEASE_TAG" ]]; then echo "::error::Tag da Release não informada."; exit 1; fi
+          R=(--repo "$GITHUB_REPOSITORY")
+          T=(); if [[ -n "$TARGET_BRANCH" ]]; then T=(--target "$TARGET_BRANCH"); fi
+          if ! gh release view "$RELEASE_TAG" "${R[@]}" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" "${R[@]}" "${T[@]}" --title "$RELEASE_TAG" --notes "Publicado pelo GitDrop." > /dev/null \
+              || gh release view "$RELEASE_TAG" "${R[@]}" > /dev/null
+          fi
+          mkdir -p "$WORK/assets"
+          while IFS=$'\t' read -r i kind size sha name; do
+            [[ "$kind" == release ]] || continue
+            mv -f "$WORK/out/$i" "$WORK/assets/$name"
+            gh release upload "$RELEASE_TAG" "$WORK/assets/$name" "${R[@]}" --clobber
+            rm -f "$WORK/assets/$name"
+            echo "ok: asset $name"
+          done < "$WORK/plan.tsv"
+          if [[ -s "$WORK/notes.md" ]]; then
+            gh release view "$RELEASE_TAG" "${R[@]}" --json body --jq .body > "$WORK/body.md"
+            marker=$(head -n 1 "$WORK/notes.md")
+            if ! grep -qF -- "$marker" "$WORK/body.md"; then
+              printf '\n\n' >> "$WORK/body.md"
+              cat "$WORK/notes.md" >> "$WORK/body.md"
+              gh release edit "$RELEASE_TAG" "${R[@]}" --notes-file "$WORK/body.md" > /dev/null
+            fi
+          fi
+
+      - name: Apagar a branch temporária
+        if: success()
+        shell: bash
+        run: |
+          WORK="${GITDROP_WORK:-$RUNNER_TEMP/gitdrop}"
+          REMOTE="${GITDROP_REMOTE:-https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git}"
+          git init -q "$WORK/cleanup"
+          git -C "$WORK/cleanup" push -q "$REMOTE" --delete "refs/heads/$STAGING_REF" \
+            || echo "::warning::Não consegui apagar $STAGING_REF; pode apagar à mão."
